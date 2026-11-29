@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'motion/react'
 import { useStore } from '../store'
 import AnalysisAdminCard from '../components/AnalysisAdminCard'
 import AdminApiKeyCard from '../components/AdminApiKeyCard'
+import AiSpendCard from '../components/AiSpendCard'
 import TabUsagePanel from '../components/TabUsagePanel'
 import {
   listUsers, adminApproveUser, adminRejectUser, adminSuspendUser, adminReinstateUser,
@@ -271,6 +272,8 @@ function AdminDashboard() {
           설정 탭에 있으면 두 탭 어디서 고쳐야 하는지 매번 헷갈린다. */}
       {section === 'ops' && (
         <>
+          {/* 지출이 맨 위다 — 키를 넣는 일보다 '지금 얼마 나가는가'를 더 자주 본다 */}
+          <AiSpendCard />
           <AdminApiKeyCard />
           <AnalysisAdminCard />
         </>

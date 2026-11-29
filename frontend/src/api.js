@@ -97,6 +97,9 @@ export const adminPromoteUser  = (uid, is_admin)  => api.post(`/admin/users/${ui
 export const adminDeleteUser   = (uid)            => api.delete(`/admin/users/${uid}`).then(r => r.data)
 export const adminGetStats     = ()               => api.get('/admin/stats').then(r => r.data)
 export const adminGetAuditLog  = (params = {})    => api.get('/admin/audit-log', { params }).then(r => r.data)
+// API 지출 원장 — 어느 기능이 돈을 쓰는가 (2026-11-29)
+export const adminAiSpend      = (days = 30)      => api.get('/admin/ai_spend', { params: { days } }).then(r => r.data)
+export const adminSetAiCronMode = (mode)          => api.post('/admin/ai_cron_mode', { mode }).then(r => r.data)
 export const getInviteCode     = ()               => api.get('/admin/invite_code').then(r => r.data)
 export const setInviteCode     = (code)           => api.put('/admin/invite_code', { code }).then(r => r.data)
 

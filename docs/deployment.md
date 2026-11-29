@@ -129,6 +129,36 @@ WantedBy=multi-user.target
 
 ## 4. cron 자동화
 
+> ### 🟥 AI 예약 작업은 기본이 **수기(manual)** 다 (2026-11-29)
+>
+> 사용자가 오너 한 명인데 cron 이 **매일** Opus 5.5 전략 리포트를 만들고 있었다.
+> 아무도 안 볼 수 있는 리포트에 월 $11 이 나갔다 — API 지출의 약 90%.
+> (청구서 간격 역산 $16.50/44일 = $0.375/일 ↔ 콘솔 사용량의 매일 Opus 2.5만 토큰.
+>  두 경로가 같은 숫자로 만나 확정했다.)
+>
+> **crontab 은 그대로 두고 서버 스위치로 막는다.** 이유 세 가지:
+> ① 되돌릴 때 서버에 안 들어가도 된다 — 관리 탭에서 끝난다
+> ② cron 이 계속 깨어나므로 "작업이 살아 있다"는 신호가 끊기지 않는다.
+>    발굴 스캔이 25일 조용히 죽었던 사고는 **흔적이 없어서** 늦게 발견됐다.
+>    건너뛴 것도 `cron_skipped_manual` 로 남는다 — 침묵과 구별된다.
+> ③ 비밀키 검사 **직후**, API 키를 꺼내기 **전**에 돌아선다. 한 줄도 안 나간다.
+>
+> | 작업 | 수기 모드에서 | 비고 |
+> |---|---|---|
+> | `refresh_strategy` | **멈춤** | Opus 5.5 — 비용의 대부분 |
+> | `macro_brief` | **멈춤** | Sonnet + 웹검색 |
+> | `weekly_rebalance` | **멈춤** | Haiku |
+> | `refresh_holdings_analysis` | **멈춤** | Sonnet + 웹검색 |
+> | `discover_scan` · `check_alerts` · `earnings_alerts` · `warm_prices` · `midterm_scan` | 그대로 돈다 | AI 미사용 = 비용 0 |
+>
+> 전환: 관리 탭 → **API 지출 — 작업별** → `[자동으로]` / `[수기로]`
+> (서버 `settings.ai_cron_mode`. 값이 없으면 manual — 돈 나가는 쪽이 기본값일 수 없다)
+>
+> 지출은 `ai_spend` 테이블에 **호출할 때마다** 적힌다. 콘솔 사용량은 모델별로만
+> 갈라 주지만 이 원장은 **작업별**로 갈라 준다(종목분석과 시황브리핑은 같은 Sonnet 이다).
+> 회귀 보호: `backend/tests/test_ai_spend.py` (24개) — 단가표 누락·꼬리표 누락·
+> 스위치 누락을 전부 정적으로 잡는다.
+
 ```cron
 # /var/spool/cron/crontabs/ubuntu
 # 일별 KST 04:00 — daon.db 백업 (tar.gz → 공개키 암호화, 30일 보관)

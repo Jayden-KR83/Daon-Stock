@@ -498,6 +498,29 @@ def _init_db():
             payload_json TEXT NOT NULL,
             PRIMARY KEY(user_id, session_key)
         );
+        -- ── API 지출 원장 (2026-11-29) ──────────────────────────────────
+        -- 왜 만드나: 카드에 $16.50 이 세 번 찍히는 동안 "어느 기능이 쓴 돈인지"
+        -- 서버 어디에도 적혀 있지 않았다. 사용량은 콘솔에만 있고, 콘솔은 모델별로만
+        -- 갈라 준다 — 같은 Sonnet 을 쓰는 종목분석과 시황브리핑을 구별하지 못한다.
+        -- 범인(매일 도는 Opus 전략 리포트)을 찾는 데 청구서 간격 역산이 필요했다.
+        -- 그건 추리지 측정이 아니다. 측정은 호출하는 쪽에서 해야 한다.
+        --
+        -- 🟥 개인 데이터는 **일부러** 넣지 않는다. 작업 이름과 토큰 수만 적는다.
+        --    user_id·티커·금액이 없으므로 이 표는 공유해도 아무것도 새지 않는다.
+        --    (CLAUDE.md '개인 데이터 격리' — 새 테이블을 만들 때마다 먼저 따진다)
+        CREATE TABLE IF NOT EXISTS ai_spend (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts            REAL NOT NULL,
+            job           TEXT NOT NULL,      -- 'strategy' | 'stock_analysis' | ...
+            model         TEXT NOT NULL,
+            input_tokens  INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read    INTEGER NOT NULL DEFAULT 0,
+            cache_write   INTEGER NOT NULL DEFAULT 0,
+            web_searches  INTEGER NOT NULL DEFAULT 0,
+            cost_usd      REAL    NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_spend_ts ON ai_spend(ts DESC);
         """)
 
 _init_db()
@@ -2262,6 +2285,107 @@ CRON_JOBS = {
 }
 
 
+# 원장의 job 키 → 사람이 읽는 이름. 키는 호출부에 박혀 있고 이름은 여기에만 있다.
+# (같은 이름을 두 곳에 적으면 반드시 어긋난다 — '섹터 규약' 1번과 같은 이유)
+AI_JOB_LABELS = {
+    'strategy':            '전략 리포트',
+    'stock_analysis':      '종목 분석',
+    'macro_brief':         '시황 브리핑',
+    'macro_brief_note':    '시황 — 내 종목 한 줄',
+    'chat':                'AI 비서 대화',
+    'portfolio_analyze':   '포트폴리오 진단',
+    'weekly_rebalance':    '주간 리밸런싱',
+    'assistant_briefing':  '비서 브리핑',
+    'principles':          '원칙 정제',
+    'youtube':             '유튜브 분석',
+    'unknown':             '미분류',
+}
+
+
+@app.get("/api/admin/ai_spend")
+def admin_ai_spend(days: int = 30, cu: dict = Depends(require_admin)):
+    """이번 달 API 지출 — 작업별.
+
+    왜 필요한가(2026-11-29): 카드에 $16.50 이 세 번 찍히는 동안 어느 기능이
+    쓴 돈인지 서버 어디에도 없었다. 콘솔 사용량은 **모델별**로만 갈라 주는데,
+    종목 분석과 시황 브리핑은 같은 Sonnet 을 쓴다 — 구별이 안 된다.
+    결국 청구서 간격을 역산해서 범인(매일 도는 Opus 전략 리포트)을 찾았다.
+    그건 추리지 측정이 아니다.
+
+    🟥 원장은 **배포 시점부터** 쌓인다. 그 전 지출은 여기 없다. 화면이
+       '이번 달 $0.4' 라고 말하면 청구서와 어긋나 보이므로, 집계 시작 시각을
+       같이 돌려준다 — 숫자를 줄 때는 기간도 같이 준다(숫자 규약 1번).
+    """
+    days = max(1, min(int(days or 30), 365))
+    now = time()
+    since = now - days * 86400
+    month_start = _month_start_epoch()
+
+    with _db() as conn:
+        first = conn.execute("SELECT MIN(ts) AS t FROM ai_spend").fetchone()
+        by_job = conn.execute(
+            "SELECT job, model, COUNT(*) AS calls,"
+            " SUM(input_tokens) AS tin, SUM(output_tokens) AS tout,"
+            " SUM(cache_read) AS tcr, SUM(web_searches) AS tsearch,"
+            " SUM(cost_usd) AS usd, MAX(ts) AS last_ts"
+            " FROM ai_spend WHERE ts >= ?"
+            " GROUP BY job, model ORDER BY usd DESC", (since,)).fetchall()
+        month = conn.execute(
+            "SELECT COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS usd"
+            " FROM ai_spend WHERE ts >= ?", (month_start,)).fetchone()
+        daily = conn.execute(
+            "SELECT CAST((ts - ?) / 86400 AS INTEGER) AS bucket,"
+            " COALESCE(SUM(cost_usd), 0) AS usd"
+            " FROM ai_spend WHERE ts >= ? GROUP BY bucket ORDER BY bucket",
+            (since, since)).fetchall()
+
+    total = sum(float(r['usd'] or 0) for r in by_job) or 0.0
+    jobs = [{
+        'job':      r['job'],
+        'label':    AI_JOB_LABELS.get(r['job'], r['job']),
+        'model':    r['model'],
+        'calls':    r['calls'],
+        'input':    int(r['tin'] or 0),
+        'output':   int(r['tout'] or 0),
+        'cache_read': int(r['tcr'] or 0),
+        'searches': int(r['tsearch'] or 0),
+        'usd':      round(float(r['usd'] or 0), 4),
+        'pct':      round(float(r['usd'] or 0) / total * 100) if total else 0,
+        'last_h':   round((now - r['last_ts']) / 3600, 1) if r['last_ts'] else None,
+    } for r in by_job]
+
+    return {
+        'mode':        _ai_cron_mode(),
+        'since_days':  days,
+        'ledger_from': (first['t'] if first and first['t'] else None),
+        'month_label': datetime.now().strftime('%Y-%m'),
+        'month_usd':   round(float(month['usd'] or 0), 4),
+        'month_calls': int(month['calls'] or 0),
+        'window_usd':  round(total, 4),
+        'jobs':        jobs,
+        'daily':       [{'day': int(r['bucket']), 'usd': round(float(r['usd'] or 0), 4)}
+                        for r in daily],
+        # 이 작업들은 수기 모드에서 돈을 쓰지 않는다. 화면이 무엇이 멈추는지 밝힌다.
+        'paused_jobs': ['refresh_strategy', 'macro_brief',
+                        'weekly_rebalance', 'refresh_holdings_analysis'],
+    }
+
+
+class AiCronModeReq(BaseModel):
+    mode: str
+
+
+@app.post("/api/admin/ai_cron_mode")
+def admin_set_ai_cron_mode(req: AiCronModeReq, cu: dict = Depends(require_admin)):
+    """AI 예약 작업 자동/수기 전환. 기본은 수기 — 돈이 나가는 쪽이 기본일 수 없다."""
+    mode = 'auto' if str(req.mode or '').strip() == 'auto' else 'manual'
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)",
+                     (AI_CRON_MODE_KEY, mode))
+    _log_event(cu.get('user_id', '?'), 'ai_cron_mode_changed', {'mode': mode})
+    return {'mode': mode}
+
+
 @app.get("/api/admin/cron_health")
 def admin_cron_health(cu: dict = Depends(require_admin)):
     """예약 작업이 **실제로 돌고 있는가.**
@@ -2960,6 +3084,105 @@ def _sanitize_payload(obj):
     return obj
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# API 지출 원장 — 쓴 돈을 쓴 자리에서 적는다 (2026-11-29)
+# ═══════════════════════════════════════════════════════════════════════════
+# 단가 (USD / 100만 토큰). 출처: Anthropic 공식 가격표 2026-11.
+# ⚠ 이 표가 틀리면 원장 전체가 조용히 틀린다. 모델을 바꿀 때 **같이** 고친다.
+#   (MODEL_ANALYSIS/DEEP/LIGHT 상수 바로 아래 주석에도 교차 표시를 남겨 뒀다)
+AI_PRICES = {
+    #                    입력   출력   캐시읽기  캐시쓰기(=입력×1.25)
+    "claude-opus-5-5":   (4.00, 20.00, 0.20,    5.00),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10,    2.50),
+    "claude-haiku-5-5":  (0.10,  0.50, 0.01,    0.125),
+    # 예전 모델 — 과거 기록을 되읽을 때만 쓰인다
+    "claude-sonnet-5":   (2.00, 10.00, 0.20,    2.50),
+    "claude-haiku-4-5":  (1.00,  5.00, 0.10,    1.25),
+}
+WEB_SEARCH_USD = 10.0 / 1000      # 검색 1회당 $0.01
+
+
+def _ai_cost_usd(model: str, usage: dict, searches: int = 0) -> float:
+    """토큰 사용량 → 달러. 모르는 모델은 0 이 아니라 Sonnet 단가로 친다.
+
+    0 으로 치면 "새 모델을 썼는데 공짜로 보이는" 최악의 실패가 난다 —
+    원장을 보는 이유가 바로 그걸 잡기 위해서다. 모르면 과소평가하지 않는다.
+    """
+    # 폴백은 MODEL_ANALYSIS 단가. 문자열을 또 박으면 모델을 바꿀 때 둘이 갈라진다.
+    pin, pout, pcr, pcw = (AI_PRICES.get(model)
+                           or AI_PRICES.get(MODEL_ANALYSIS)
+                           or (2.00, 10.00, 0.10, 2.50))
+    g = lambda k: int(usage.get(k) or 0)      # noqa: E731
+    return round(
+        g('input_tokens')                / 1e6 * pin
+        + g('output_tokens')             / 1e6 * pout
+        + g('cache_read_input_tokens')   / 1e6 * pcr
+        + g('cache_creation_input_tokens') / 1e6 * pcw
+        + max(0, int(searches or 0)) * WEB_SEARCH_USD,
+        6)
+
+
+def _record_ai_spend(job: str, model: str, usage: dict, searches: int = 0) -> None:
+    """한 번의 Claude 호출을 원장에 적는다. **절대 예외를 올리지 않는다.**
+
+    기록이 본 기능을 죽이면 안 된다 — 장부 때문에 전략 리포트가 실패하는 건
+    고치려던 문제보다 나쁘다. 실패하면 조용히 넘어가되 이벤트로는 남긴다.
+    """
+    try:
+        usage = usage or {}
+        with _db() as conn:
+            conn.execute(
+                "INSERT INTO ai_spend (ts, job, model, input_tokens, output_tokens,"
+                " cache_read, cache_write, web_searches, cost_usd)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (time(), (job or 'unknown')[:40], model,
+                 int(usage.get('input_tokens') or 0),
+                 int(usage.get('output_tokens') or 0),
+                 int(usage.get('cache_read_input_tokens') or 0),
+                 int(usage.get('cache_creation_input_tokens') or 0),
+                 int(searches or 0),
+                 _ai_cost_usd(model, usage, searches)))
+    except Exception as e:
+        try:
+            _log_event('__system__', 'ai_spend_write_failed',
+                       {'job': job, 'error': str(e)[:160]})
+        except Exception:
+            pass
+
+
+# ─── 자동/수기 전환 (2026-11-29, 오너 결정) ──────────────────────────────
+# 사용자가 오너 한 명인데 cron 이 매일 Opus 전략 리포트를 만들고 있었다.
+# 아무도 안 볼 수 있는 리포트에 월 $11 이 나갔다. "쓸 때 만든다"로 바꾼다.
+#
+# 🟥 왜 crontab 을 지우지 않고 서버 스위치로 막는가:
+#   ① crontab 을 지우면 되돌릴 때 서버에 다시 들어가야 한다. 스위치는 앱에서 끝난다.
+#   ② cron 이 계속 깨어나므로 "작업이 살아 있다"는 신호가 끊기지 않는다.
+#      발굴 스캔이 25일 동안 조용히 죽어 있던 사고가 **흔적이 없어서** 늦게 발견됐다.
+#      건너뛴 것도 기록으로 남는다 — 침묵과 구별된다.
+#   ③ 돈은 한 줄도 안 나간다. 비밀키 검사 직후, AI 를 부르기 전에 돌아선다.
+AI_CRON_MODE_KEY = 'ai_cron_mode'
+
+
+def _ai_cron_mode() -> str:
+    """'manual'(기본) | 'auto'. 설정이 없으면 manual — 안전한 쪽이 기본값이다."""
+    try:
+        with _db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key=?",
+                               (AI_CRON_MODE_KEY,)).fetchone()
+        return 'auto' if (row and row['value'] == 'auto') else 'manual'
+    except Exception:
+        return 'manual'
+
+
+def _skip_if_manual(job: str) -> dict | None:
+    """수기 모드면 건너뛸 응답을 돌려준다(= 호출부는 즉시 return). 자동이면 None."""
+    if _ai_cron_mode() == 'auto':
+        return None
+    _log_event('__cron__', 'cron_skipped_manual', {'job': job})
+    return {'skipped': 'manual_mode', 'job': job,
+            'hint': '관리 탭 → API 지출에서 자동 실행을 켤 수 있습니다'}
+
+
 def _anthropic_post(payload: dict, api_key: str, timeout: int) -> requests.Response:
     """Anthropic /v1/messages 호출 — 429/529 시 1회 자동 재시도 (Retry-After 헤더 존중, 최대 8초 대기)."""
     url = "https://api.anthropic.com/v1/messages"
@@ -2984,7 +3207,7 @@ def _anthropic_post(payload: dict, api_key: str, timeout: int) -> requests.Respo
 
 def _call_claude(api_key: str, model: str, prompt: str, max_tokens: int, timeout: int,
                  return_meta: bool = False, system: str | None = None,
-                 effort: str | None = None):
+                 effort: str | None = None, job: str = ''):
     """Claude API 호출 — system 프롬프트로 순수 JSON 반환 강제. 429/529는 1회 자동 재시도.
 
     return_meta=True 면 (text, {'stop_reason': ...}) 를 준다.
@@ -3029,6 +3252,9 @@ def _call_claude(api_key: str, model: str, prompt: str, max_tokens: int, timeout
     # 마지막 text 블록을 쓰는 이유도 같다 — 앞쪽 블록은 추론 과정일 수 있고,
     # 최종 JSON 은 늘 마지막 text 블록에 온다.
     data = resp.json()
+    # 본문을 꺼내기 **전에** 적는다. 아래 파싱이 실패해도 돈은 이미 나갔다 —
+    # 실패한 호출이 원장에서 빠지면 "청구서보다 장부가 적은" 상태가 된다.
+    _record_ai_spend(job or 'unknown', model, data.get('usage') or {})
     texts = [b.get("text", "") for b in (data.get("content") or [])
              if isinstance(b, dict) and b.get("type") == "text"]
     texts = [t for t in texts if t.strip()]
@@ -3047,7 +3273,8 @@ def _call_claude(api_key: str, model: str, prompt: str, max_tokens: int, timeout
 def _call_claude_with_search(api_key: str, model: str, prompt: str,
                              max_tokens: int = 8192, max_searches: int = 4,
                              timeout: int = 180,
-                             errors_out: list | None = None) -> tuple[str, list]:
+                             errors_out: list | None = None,
+                             job: str = '') -> tuple[str, list]:
     """Claude API 호출 + web_search 도구 사용. (마지막 텍스트 블록, 인용 출처 리스트) 반환.
 
     중요: web_search를 쓰면 응답에 thinking-text 블록이 여러 개 포함됨.
@@ -3095,6 +3322,12 @@ def _call_claude_with_search(api_key: str, model: str, prompt: str,
         raise HTTPException(resp.status_code, _ai_error_message(resp.status_code, body_excerpt))
 
     data = resp.json()
+    # 원장 기록 — 검색은 토큰과 별도로 과금된다($10/1,000회). usage 안의
+    # server_tool_use.web_search_requests 가 **실제로 돈 횟수**다. max_uses 는
+    # 상한일 뿐이라 그걸로 세면 늘 과대계상된다.
+    _usage = data.get('usage') or {}
+    _searches = int(((_usage.get('server_tool_use') or {}).get('web_search_requests')) or 0)
+    _record_ai_spend(job or 'unknown', model, _usage, _searches)
     text_blocks: list[str] = []   # 모든 text 블록 순서대로
     citations: list[dict] = []
     seen_urls: set[str] = set()
@@ -5846,9 +6079,10 @@ def _gen_macro_brief(session: str, snap: list) -> dict:
         if is_pre:
             text, _src = _call_claude_with_search(
                 api_key, MODEL_ANALYSIS, prompt, max_tokens=4500, max_searches=3,
+                job='macro_brief',
                 timeout=240, errors_out=search_errs)
         else:
-            text = _call_claude(api_key, MODEL_ANALYSIS, prompt, 4000, 150)
+            text = _call_claude(api_key, MODEL_ANALYSIS, prompt, 4000, 150, job='macro_brief')
         data = _parse_claude_json(text)
     except Exception as e:
         return {'ok': False, 'reason': 'api_error', 'error': str(e)[:200]}
@@ -5977,7 +6211,7 @@ def _gen_user_macro_note(uid: str, brief: dict, links: list) -> str | None:
         'JSON 으로만: {"note": "본문"}'
     )
     try:
-        text = _call_claude(api_key, MODEL_LIGHT, prompt, 500, 45)
+        text = _call_claude(api_key, MODEL_LIGHT, prompt, 500, 45, job='macro_brief_note')
         data = _parse_claude_json(text)
         note = (data or {}).get('note')
         return note if isinstance(note, str) and note.strip() else None
@@ -6110,6 +6344,9 @@ def cron_macro_brief(req: MacroBriefReq):
             secret = row['value']
     if not secret or req.cron_secret != secret:
         raise HTTPException(403, "invalid cron secret")
+    skip = _skip_if_manual('macro_brief')
+    if skip:
+        return skip
 
     session = req.session or _macro_session_key()
     with _db() as conn:
@@ -6672,7 +6909,7 @@ def analyze(req: AnalyzeReq, cu: dict = Depends(require_ai_enabled)):
         'JSON만 응답: {"diagnosis":"...","risks":"...","rebalance":"...","positioning":"...","outlook":"..."}'
     )
     try:
-        text = _call_claude(api_key, MODEL_LIGHT, prompt, 1800, 80)
+        text = _call_claude(api_key, MODEL_LIGHT, prompt, 1800, 80, job='portfolio_analyze')
         try:
             res = _parse_claude_json(text)
         except Exception:
@@ -6891,6 +7128,7 @@ def _generate_stock_analysis(ticker: str, name_hint: str, api_key: str) -> dict:
 
     # ── 3) Claude Sonnet 4.6 + web_search 호출 ────────────────────
     text, citations = _call_claude_with_search(
+        job='stock_analysis',
         api_key=api_key,
         model=MODEL_ANALYSIS,
         prompt=prompt,
@@ -6983,7 +7221,7 @@ def youtube_analyze(req: YoutubeReq, cu: dict = Depends(require_ai_enabled)):
               f"1. 핵심 요약 (3줄)\n2. 언급된 투자 종목/섹터\n3. 투자 시사점\n4. 관련 추천 종목 (티커 포함, 최대 5개)\n\n"
               f'JSON: {{"summary":"...","tickers":[{{"ticker":"AAPL","name":"Apple","reason":"..."}}],"insight":"..."}}')
     try:
-        content = _call_claude(api_key, MODEL_LIGHT, prompt, 1024, 60)
+        content = _call_claude(api_key, MODEL_LIGHT, prompt, 1024, 60, job='youtube')
         try:
             return _parse_claude_json(content)
         except Exception:
@@ -7414,7 +7652,7 @@ def _run_strategy_job(cache_key, user_id, scope, fp, prompt, api_key, summary_me
         # 모델 상수는 MODEL_ANALYSIS 한 곳에서만 정한다(파일 상단 주석 참조).
         # max_tokens 9000 → 16000 (2026-11-01). 상한일 뿐 생성한 만큼만 과금된다.
         # 9000 에서 실제로 잘렸다 — 리포트가 한국어라 토큰을 많이 먹는다.
-        text, meta = _call_claude(api_key, MODEL_DEEP, prompt, 16000, 240,
+        text, meta = _call_claude(api_key, MODEL_DEEP, prompt, 16000, 240, job='strategy',
                                   return_meta=True, effort='high')
         try:
             result = _parse_claude_json(text)
@@ -11317,7 +11555,7 @@ def _weekly_rebalance_for_user(uid: str, api_key: str) -> int:
         "\n=== 섹터 비중 ===\n" + "\n".join(sec_lines)
     )
     try:
-        text = _call_claude(api_key, MODEL_LIGHT, prompt, 700, 60,
+        text = _call_claude(api_key, MODEL_LIGHT, prompt, 700, 60, job='weekly_rebalance',
                             system=PROSE_SYSTEM)
     except Exception:
         return 0
@@ -11348,6 +11586,9 @@ def cron_weekly_rebalance(req: TriggerReq):
         if row: secret = row['value']
     if not secret or req.cron_secret != secret:
         raise HTTPException(403, "invalid cron secret")
+    skip = _skip_if_manual('weekly_rebalance')
+    if skip:
+        return skip
     api_key = _stored_api_key()
     if not api_key:
         return {'processed': 0, 'reason': 'no_api_key'}
@@ -11735,6 +11976,9 @@ def cron_refresh_holdings_analysis(req: RefreshHoldingsReq):
         if row: secret = row['value']
     if not secret or req.cron_secret != secret:
         raise HTTPException(403, "invalid cron secret")
+    skip = _skip_if_manual('refresh_holdings_analysis')
+    if skip:
+        return skip
     api_key = _stored_api_key()
     if not api_key:
         return {'refreshed': 0, 'reason': 'no_api_key'}
@@ -12384,7 +12628,8 @@ def distill_principles(cu: dict = Depends(require_approved)):
         'JSON 으로만: {"principles":[{"text":"...","evidence":"..."}]}'
     )
     try:
-        data = _parse_claude_json(_call_claude(api_key, MODEL_LIGHT, prompt, 1200, 60))
+        data = _parse_claude_json(_call_claude(api_key, MODEL_LIGHT, prompt, 1200, 60,
+                                       job='principles'))
     except Exception as e:
         return {'ok': False, 'reason': 'ai_failed', 'detail': str(e)[:120]}
 
@@ -12525,7 +12770,7 @@ def assistant_briefing(force: bool = False, cu: dict = Depends(require_approved)
         '{"brief": "본문", "questions": ["질문1", "질문2"]}'
     )
     try:
-        text = _call_claude(api_key, MODEL_LIGHT, prompt, 1200, 60)
+        text = _call_claude(api_key, MODEL_LIGHT, prompt, 1200, 60, job='assistant_briefing')
         data = _parse_claude_json(text)
     except HTTPException as e:
         return {'speak': False, 'reason': 'ai_failed', 'detail': str(e.detail)[:120]}
@@ -12708,6 +12953,11 @@ def chat_send(req: ChatReq, cu: dict = Depends(require_approved)):
                 {"message": "응답 중 오류: %s" % str(e)[:120]}, ensure_ascii=False)
             return
 
+        # 원장에 적는다. 이 호출은 _call_claude 를 타지 않고 직접 스트리밍하므로
+        # (SSE 라 블로킹 헬퍼를 못 쓴다) 기록도 여기서 직접 한다.
+        # 🟥 개인 정보는 넣지 않는다 — 작업 이름과 토큰 수뿐이다.
+        _record_ai_spend('chat', payload.get('model') or MODEL_ANALYSIS, usage)
+
         answer = "".join(answer_parts).strip()
         # 데모 계정은 공용이므로 대화를 남기지 않는다(위 chat_history 주석 참조).
         if answer and _is_demo(cu):
@@ -12838,6 +13088,10 @@ def cron_refresh_strategy(req: RefreshStrategyReq):
             secret = row['value']
     if not secret or req.cron_secret != secret:
         raise HTTPException(403, "invalid cron secret")
+    # 🟥 API 비용의 ~90% 가 이 한 줄 아래에서 났다 — 매일 도는 Opus 전략 리포트.
+    skip = _skip_if_manual('refresh_strategy')
+    if skip:
+        return skip
     if not _stored_api_key():
         return {'refreshed': 0, 'reason': 'no_api_key'}
 
