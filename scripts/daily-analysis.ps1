@@ -137,62 +137,101 @@ $outFile = Join-Path $WORK "payload.json"
 if (Test-Path $outFile) { Remove-Item $outFile }
 
 $promptTemplate = Get-Content (Join-Path $PSScriptRoot "daily-analysis-prompt.md") -Raw -Encoding utf8
-$prompt = $promptTemplate -replace '\{\{TARGETS\}\}', $list -replace '\{\{OUTFILE\}\}', ($outFile -replace '\\','/')
 
-# ── 3~4. 생성 + 검증 (실패 시 1회 재시도) ─────────────────────────
-# --tools 로 Bash 를 빼서 파일 쓰기와 웹 조사만 가능하게 제한한다.
-# 무인 실행이므로 권한 프롬프트가 뜨면 그대로 멈춘다 → acceptEdits 로 파일 쓰기 허용.
+# ── 3~4. 종목별로 하나씩 생성 + 검증 ──────────────────────────────
+# 2026-11-29 개편 — 그 전에는 6종목을 **한 번에** 시켰다.
 #
-# 재시도를 두는 이유: 2026-08-20 실행에서 생성 결과가 필드명을 camelCase 로 바꾸고
-# (analystViews) 절반을 누락해 검증에 걸렸다. 검증기가 막아 데이터는 안전했지만
-# 그날 갱신이 통째로 버려졌다. 무인 작업에서는 한 번의 흔들림으로 하루를 날리지 않게
-# 재시도가 필요하다. 단 2회까지만 — 계속 실패하면 프롬프트나 스키마 문제이므로
-# 조용히 반복하기보다 로그를 남기고 멈추는 편이 낫다.
-$maxTry = 2
-$ok = $false
-for ($try = 1; $try -le $maxTry; $try++) {
-    if (Test-Path $outFile) { Remove-Item $outFile }
-    Log "분석 생성 중... (시도 $try/$maxTry · 종목당 1~2분 소요)"
+#   실행 57회 중 주입 성공 4회(10-18 이후 21회 중 1회). 프롬프트는 13개 키를
+#   snake_case 로 정확히 요구하고 자가점검 절차까지 적혀 있는데, 모델이 실제로
+#   쓴 것은 recommendation·priceTarget·summary·sources 네 개뿐이었다.
+#   조사는 제대로 했다(출처 링크가 로그에 남아 있다) — **출력에서 줄인 것**이다.
+#   6종목 x 13필드를 한 번에 쓰라는 요구 자체가 과했다.
+#
+#   그리고 한 번에 묶으면 실패도 같이 온다. 6개가 전부 같은 이유로 떨어졌다.
+#
+# → 한 종목씩 부른다. 출력량이 1/6 이라 스키마를 지킬 여지가 생기고,
+#   한 종목이 실패해도 나머지는 주입된다.
+#
+# 비용: claude -p 는 구독(OAuth)이라 **API 과금이 아니다.** 호출 수가 6배가 돼도
+#   토큰 총량은 비슷하다(같은 양을 나눠 쓸 뿐). 오히려 재시도가 줄어 적게 든다.
+$accepted = @()
+$rejected = @()
+$maxTry   = 2
 
-    $p = $prompt
-    if ($try -gt 1) {
-        $p = $prompt + "`n`n[재시도] 직전 시도는 필수 키를 빠뜨리거나 이름을 camelCase 로 바꿔 거부됐습니다. 13개 키 이름을 snake_case 그대로 전부 넣었는지 저장 후 Read 로 반드시 확인하세요."
-    }
-    $claudeArgs = @(
-        '-p', $p,
-        '--tools', 'WebSearch,WebFetch,Write,Read',
-        '--permission-mode', 'acceptEdits',
-        '--add-dir', $WORK,
-        '--model', 'sonnet'
-    )
-    # claude 의 출력은 파일로 받는다. 예전엔 `2>&1 | Out-Null` 이라 실패 이유가 사라졌다 —
-    # 인증 만료("OAuth session expired")처럼 사람이 조치해야 하는 오류도 로그에 안 남았다.
-    $claudeLog = Join-Path $WORK "claude-last.log"
-    $null = Invoke-Native "분석 생성(claude)" { & claude @claudeArgs *> $claudeLog } -Tries 1
+foreach ($t in $targets) {
+    $safe = ($t.ticker -replace '[^A-Za-z0-9]', '_')
+    $one  = Join-Path $WORK ("payload-$safe.json")
+    $line = "- $($t.ticker) : $($t.name)"
+    $got  = $false
 
-    if (-not (Test-Path $outFile)) {
-        Log "  payload.json 이 생성되지 않음"
-        if (Test-Path $claudeLog) {
-            $tail = (Get-Content $claudeLog -Tail 5) -join ' / '
-            Log "  claude 출력 끝부분: $tail"
-            if ($tail -match 'OAuth|authenticate|login|credit') {
-                Log "  ⚠ 인증·크레딧 문제로 보인다 — 이 PC 에서 `claude /login` 또는 잔액 확인이 필요하다."
-            }
+    for ($try = 1; $try -le $maxTry; $try++) {
+        if (Test-Path $one) { Remove-Item $one }
+        Log "[$($t.ticker)] 분석 생성 중... (시도 $try/$maxTry)"
+
+        $p = $promptTemplate -replace '\{\{TARGETS\}\}', $line -replace '\{\{OUTFILE\}\}', ($one -replace '\\', '/')
+        if ($try -gt 1) {
+            $p = $p + "`n`n[재시도] 직전 시도는 필수 키를 빠뜨리거나 이름을 camelCase 로 바꿔 거부됐습니다. 13개 키를 snake_case 그대로 전부 넣고, sources 는 {`"title`",`"url`"} 객체 배열로 쓰세요. 저장 후 Read 로 반드시 확인하세요."
         }
-        continue
+
+        $claudeArgs = @(
+            '-p', $p,
+            '--tools', 'WebSearch,WebFetch,Write,Read',
+            '--permission-mode', 'acceptEdits',
+            '--add-dir', $WORK,
+            '--model', 'sonnet'
+        )
+        # claude 의 출력은 파일로 받는다. 예전엔 `2>&1 | Out-Null` 이라 실패 이유가 사라졌다 —
+        # 인증 만료("OAuth session expired")처럼 사람이 조치해야 하는 오류도 로그에 안 남았다.
+        $claudeLog = Join-Path $WORK "claude-$safe.log"
+        $null = Invoke-Native "분석 생성(claude $($t.ticker))" { & claude @claudeArgs *> $claudeLog } -Tries 1
+
+        if (-not (Test-Path $one)) {
+            Log "  [$($t.ticker)] 파일이 생성되지 않음"
+            if (Test-Path $claudeLog) {
+                $tail = (Get-Content $claudeLog -Tail 5) -join ' / '
+                Log "  claude 출력 끝부분: $tail"
+                if ($tail -match 'OAuth|authenticate|login|credit') {
+                    Log "  ⚠ 인증·크레딧 문제로 보인다 — 이 PC 에서 `claude /login` 또는 잔액 확인이 필요하다."
+                }
+            }
+            continue
+        }
+
+        # 검증기는 UTF-8 파일로 분리해 둔다 — here-string 에 한글을 심으면 리터럴이 깨져
+        # 정상 payload 를 불합격 처리한다(2026-08-18 실제 발생).
+        $vr = & python (Join-Path $PSScriptRoot "validate_analysis_payload.py") $one --prune 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $accepted += (Get-Content $one -Raw -Encoding utf8 | ConvertFrom-Json)
+            Log "  [$($t.ticker)] 통과"
+            $got = $true
+            break
+        }
+        Log ("  [$($t.ticker)] 검증 실패 (시도 $try/$maxTry) — " + (($vr -join ' / ')))
     }
 
-    # 검증기는 UTF-8 파일로 분리해 둔다 — here-string 에 한글을 심으면 리터럴이 깨져
-    # 정상 payload 를 불합격 처리한다(2026-08-18 실제 발생).
-    # --prune: 통과한 종목만 남기고 나머지는 이름을 불러 제외한다.
-    # 2026-10-17 이전에는 하나라도 어긋나면 전체를 버렸다. 공모펀드처럼 웹에 자료가
-    # 없는 종목이 섞이면 멀쩡한 5종목까지 함께 버려져, 35회 실행 중 2회만 주입됐다.
-    $vr = & python (Join-Path $PSScriptRoot "validate_analysis_payload.py") $outFile --prune 2>&1
-    Log ($vr -join "`n")
-    if ($LASTEXITCODE -eq 0) { $ok = $true; break }
-    Log "  검증 실패 (시도 $try/$maxTry)"
+    if (-not $got) { $rejected += $t.ticker }
 }
-if (-not $ok) { Log "검증 실패 — 주입하지 않고 종료"; exit 1 }
+
+Log "생성 결과 — 통과 $($accepted.Count)종목 · 실패 $($rejected.Count)종목$(if ($rejected.Count) { ' (' + ($rejected -join ', ') + ')' })"
+
+# 🟥 한 종목이라도 통과하면 주입한다. 예전에는 전부 아니면 전무였다 —
+#    멀쩡한 5종목이 못난 1종목 때문에 버려지는 일이 실제로 있었다(2026-10-17 메모).
+if ($accepted.Count -eq 0) { Log "통과한 종목이 없다 — 주입하지 않고 종료"; exit 1 }
+
+# 합쳐서 한 파일로. ConvertTo-Json 은 기본 깊이가 2라 중첩 객체를 "System.Object[]"
+# 로 납작하게 만든다 — 깊이를 넉넉히 준다.
+$outFile = Join-Path $WORK "payload.json"
+if (Test-Path $outFile) { Remove-Item $outFile }
+# 배열 원소가 1개면 ConvertTo-Json 이 배열을 벗겨 객체 하나로 쓴다. 주입기는 배열을
+# 기대하므로 @() 로 감싸 모양을 고정한다.
+$json = ConvertTo-Json -InputObject @($accepted) -Depth 12
+[System.IO.File]::WriteAllText($outFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+
+# 합친 뒤 한 번 더 검증한다 — 합치는 과정(ConvertTo-Json 깊이·배열 벗겨짐)에서
+# 모양이 망가질 수 있고, 그건 종목별 검증이 못 잡는다.
+$vr = & python (Join-Path $PSScriptRoot "validate_analysis_payload.py") $outFile --prune 2>&1
+Log ($vr -join "`n")
+if ($LASTEXITCODE -ne 0) { Log "합친 payload 검증 실패 — 주입하지 않고 종료"; exit 1 }
 
 if ($DryRun) { Log "DryRun — 주입 생략. 결과: $outFile"; exit 0 }
 

@@ -173,3 +173,48 @@ def test_discover_scan_is_fresh():
         f'발굴 스캔이 {age_h:.1f}시간({age_h / 24:.1f}일) 멈췄다. '
         '매일 22:00 UTC cron(daon-discover-scan.sh)이 도는지 확인할 것. '
         '앱 안에서는 /api/admin/cron_health 로 볼 수 있다.')
+
+
+# ── 스캔이 중간에 죽어도 간 만큼은 남는다 (2026-11-29) ──────────────
+def test_scan_saves_each_stage_not_only_at_the_end():
+    """🟥 전에는 3단계를 전부 끝낸 뒤 한 번에 저장했다.
+
+    개별종목 212종이 전체 소요의 80%인데, 그 뒤 어디서든 죽으면 그 11분이
+    **통째로 버려졌다.** 발굴 스캔이 25일 멈춰 있었는데 데이터가 전혀 안 바뀐
+    이유가 이 구조다 — 중간까지 간 흔적조차 남지 않는다.
+    """
+    i = SRC.index('def _do_discover_scan')
+    body = SRC[i:SRC.index('\n@app.post("/api/cron/discover_scan")')]
+    # 저장이 3번 일어나고, 첫 저장이 ETF 수집보다 **앞**에 있어야 한다
+    assert body.count('_store_discovery_rows(conn,') == 3
+    first_save = body.index('_store_discovery_rows(conn, scored,')
+    etf_fetch  = body.index('_discovery_etf_universe()')
+    assert first_save < etf_fetch, '개별종목 저장이 ETF 수집보다 뒤에 있다 — 죽으면 다 잃는다'
+
+
+def test_scan_uses_one_timestamp_for_all_stages():
+    """단계마다 now 를 새로 찍으면 뒤 단계가 앞 단계를 '고아'로 만들어 지운다."""
+    i = SRC.index('def _do_discover_scan')
+    body = SRC[i:SRC.index('\n@app.post("/api/cron/discover_scan")')]
+    assert body.count('now = time()') == 1, 'now 를 여러 번 찍는다 — 앞 단계가 지워진다'
+
+
+def test_orphan_delete_runs_only_after_all_stages():
+    """중간에 죽어 삭제까지 못 가면 옛 행이 남는다 — 그게 맞다.
+    낡은 데이터가 남는 편이 멀쩡한 데이터가 지워지는 것보다 낫다."""
+    i = SRC.index('def _do_discover_scan')
+    body = SRC[i:SRC.index('\n@app.post("/api/cron/discover_scan")')]
+    last_save = body.rindex('_store_discovery_rows(conn,')
+    delete    = body.index('DELETE FROM discovery_scores WHERE computed_at')
+    assert last_save < delete, '고아 삭제가 마지막 저장보다 앞에 있다'
+
+
+def test_cron_scan_does_not_block_the_request():
+    """🟥 261종 x 동시성 2 = 11분 이상인데 cron 의 curl 타임아웃은 15분이다.
+    여유가 거의 없고, 유니버스가 조금만 늘면 넘친다. 수동 갱신은 이미 스레드로
+    도는데 cron 만 동기로 남아 있을 이유가 없다."""
+    i = SRC.index('def cron_discover_scan')
+    body = SRC[i:SRC.index('\n@app.get("/api/discover/scan_status")')]
+    assert 'threading.Thread' in body, 'cron 이 동기로 돈다 — curl 타임아웃에 걸린다'
+    assert 'return _do_discover_scan()' not in body
+    assert "_discover_scan_busy['v']" in body, 'cron 과 수동 갱신이 겹치면 두 번 돈다'

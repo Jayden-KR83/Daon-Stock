@@ -9899,6 +9899,22 @@ def _do_discover_scan() -> dict:
                     'elapsed_s': round(time() - t0, 1)})
         scored = _garp_score(rows)
 
+        # 🟥 2026-11-29: **여기서 바로 저장한다.**
+        #   전에는 3단계(개별종목·ETF·저점발굴)를 전부 끝낸 뒤 한 번에 저장했다.
+        #   개별종목 212종이 전체 소요의 80%를 차지하는데, 그 뒤 어디서든 죽으면
+        #   **그 11분이 통째로 버려졌다.** 발굴 스캔이 25일 멈춰 있었는데 데이터가
+        #   전혀 안 바뀐 이유가 이 구조다 — 중간까지 간 흔적조차 남지 않는다.
+        #   단계마다 저장하면, 죽어도 간 만큼은 남는다.
+        #
+        #   now 는 **한 번만** 찍어 세 단계가 같은 시각을 쓰게 한다. 단계마다 새로
+        #   찍으면 뒤 단계가 앞 단계를 '고아'로 만들어 지워 버린다(아래 DELETE).
+        now = time()
+        with _db() as conn:
+            _store_discovery_rows(conn, scored, now)
+        _log_event('__cron__', 'discover_scan_progress',
+                   {'stage': 'stocks_saved', 'done': len(scored),
+                    'elapsed_s': round(time() - t0, 1)})
+
         # 2) ETF (추세·저비용·규모 전용 모델)
         etf_uni = _discovery_etf_universe()
         etf_rows: list = []
@@ -9914,6 +9930,8 @@ def _do_discover_scan() -> dict:
                    {'stage': 'etf_done', 'done': len(etf_rows),
                     'elapsed_s': round(time() - t0, 1)})
         etf_scored = _etf_score(etf_rows)
+        with _db() as conn:
+            _store_discovery_rows(conn, etf_scored, now)
 
         # 3) 저점 발굴 (AI·바이오 혁신/턴어라운드 전용 모델)
         innov_uni = _discovery_innov_universe()
@@ -9928,13 +9946,14 @@ def _do_discover_scan() -> dict:
                 innov_rows.append(m)
         innov_scored = _innov_score(innov_rows)
 
-        now = time()
         with _db() as conn:
-            _store_discovery_rows(conn, scored, now)
-            _store_discovery_rows(conn, etf_scored, now)
             _store_discovery_rows(conn, innov_scored, now)
             # 고아 행 제거: 이번 스캔에서 갱신 안 된(universe에서 빠진/상폐된) 티커 삭제.
             # 안 하면 제거된 티커(예: PXD)가 옛 gate_pass=1로 영구 잔존해 추천에 노출됨.
+            #
+            # 🟥 이 삭제는 **세 단계가 전부 끝난 뒤에만** 돈다. 중간에 죽어 여기 못 오면
+            #   옛 ETF·저점발굴 행이 남는데, 그게 맞다 — 낡은 데이터가 남는 것이
+            #   멀쩡한 데이터가 지워지는 것보다 낫다(화면은 스캔 시각을 함께 띄운다).
             conn.execute("DELETE FROM discovery_scores WHERE computed_at < ?", (now - 1,))
 
         out = {'scanned': len(universe) + len(etf_uni) + len(innov_uni),
@@ -9984,7 +10003,22 @@ def cron_discover_scan(req: DiscoverScanReq):
         return {'error': 'cron_secret 초기화. 다시 호출 필요.', 'set': True}
     if req.cron_secret != secret:
         raise HTTPException(403, "invalid cron secret")
-    return _do_discover_scan()
+
+    # 🟥 2026-11-29: 동기 실행을 버린다.
+    #   이 스캔은 261종(개별 212 + ETF 29 + 혁신 20)을 동시성 2로 긁어 **11분 이상**
+    #   걸린다. cron 스크립트의 curl 타임아웃은 15분 — 여유가 거의 없고, 유니버스가
+    #   조금만 늘면 넘친다. curl 이 끊긴 뒤 서버가 계속 도는지 여부는 보장되지 않는다.
+    #   수동 갱신(/api/discover/rescan)은 이미 스레드로 돌린다. cron 만 동기로 남아
+    #   있을 이유가 없다 — 같은 모양으로 맞춘다.
+    #
+    #   중복 방지는 _discover_scan_busy 가 한다. cron 과 수동 갱신이 겹쳐도
+    #   두 번 돌지 않는다.
+    if _discover_scan_busy['v']:
+        el = (time() - float(_discover_scan_busy.get('started_at') or time())) / 60.0
+        return {'status': 'already_running', 'elapsed_min': round(el, 1)}
+    import threading
+    threading.Thread(target=_do_discover_scan, daemon=True).start()
+    return {'status': 'started'}
 
 
 @app.get("/api/discover/scan_status")
