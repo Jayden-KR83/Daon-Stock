@@ -10056,6 +10056,79 @@ class DiscoverScanReq(BaseModel):
 _discover_scan_busy = {'v': False, 'started_at': 0.0,
                        'finished_at': 0.0, 'last_error': ''}
 
+# 정상 소요 7~11분. 데드라인은 그 두 배 — 넘기면 '느린 것'이 아니라 '멈춘 것'이다.
+DISCOVER_SCAN_DEADLINE_S = 20 * 60
+DISCOVER_SCAN_STALL_MIN  = 25
+
+
+def _scan_busy_min() -> float | None:
+    """지금 **정상적으로** 돌고 있으면 경과 분, 아니면 None.
+
+    🟥 2026-12-02 사고: 예전에는 `_discover_scan_busy['v']` 만 봤다.
+      스캔 스레드가 멈추면 이 값이 **영원히 True** 로 남아, [지금 갱신] 과 cron 이
+      둘 다 "이미 갱신 중입니다" 만 반복했다. 오너가 11-29 에 누른 뒤 3일 동안
+      그 상태였고 데이터는 28.7일 전 그대로였다.
+
+      더 나쁜 것은 — `scan_status` 는 25분이 넘으면 **stalled 라고 이미 판정하고
+      있었다.** 판정만 하고 아무도 그 판정으로 행동하지 않았다.
+      감지기를 만들어 두고 문에 연결하지 않으면 감지기가 아니다.
+      → 여기서 판정과 조치를 한 곳에 둔다. 두 입구가 모두 이 함수를 쓴다.
+    """
+    st = _discover_scan_busy
+    if not st.get('v'):
+        return None
+    el = (time() - float(st.get('started_at') or time())) / 60.0
+    if el > DISCOVER_SCAN_STALL_MIN:
+        st['v'] = False
+        st['finished_at'] = time()
+        st['last_error'] = f'{round(el)}분째 응답이 없어 중단된 것으로 처리했습니다'
+        _log_event('__cron__', 'discover_scan_stale_cleared',
+                   {'elapsed_min': round(el, 1)})
+        return None
+    return el
+
+
+def _scan_collect(fn, items: list, deadline: float, stage: str) -> list:
+    """items 를 동시성 2로 긁되 **데드라인을 넘기면 포기하고 간 만큼 돌려준다.**
+
+    🟥 2026-12-02 사고의 핵심: 예전에는
+        `with _cf.ThreadPoolExecutor(max_workers=2) as ex: ex.map(fn, items)`
+      였다. 개별 네트워크 호출에는 **전부 타임아웃이 걸려 있었는데도** 스캔이
+      3일 동안 끝나지 않았다. 이유는 `with` 블록의 종료가 `shutdown(wait=True)`
+      이기 때문이다 — 안쪽 타임아웃은 *결과를 포기할 뿐 스레드를 죽이지 못한다.*
+      멈춘 워커가 하나라도 있으면 `with` 가 영원히 안 빠져나온다.
+
+      그 스레드가 1GB VM 의 메모리를 붙들었고, 페이지 캐시가 말라
+      **정적 파일이 콜드일 때 안 읽혔다** — 앱이 통째로 안 떴다.
+      (밖에서 본 증상: Content-Length 는 맞는데 본문이 45초에 151KB 에서 끊김.
+       끊기는 파일이 매번 바뀌었다 = 파일 손상이 아니라 자원 고갈)
+
+    → 전체 데드라인을 두고, 넘기면 `wait=False` 로 손을 턴다.
+      "느리게라도 끝나겠지"는 틀렸다. 안 끝나는 경로가 실재한다.
+    """
+    out: list = []
+    done = 0
+    ex = _cf.ThreadPoolExecutor(max_workers=2)
+    try:
+        futs = [ex.submit(fn, it) for it in items]
+        for fut in _cf.as_completed(futs, timeout=max(1.0, deadline - time())):
+            try:
+                out.append(fut.result())
+            except Exception:
+                pass            # 종목당 격리 — 한 종목이 전체를 멈추지 않는다
+            done += 1
+            if done % 50 == 0:
+                _log_event('__cron__', 'discover_scan_progress',
+                           {'stage': stage, 'done': done, 'total': len(items)})
+    except (_cf.TimeoutError, TimeoutError):
+        # 포기도 기록으로 남긴다. 조용히 적게 돌아오면 '데이터 부족'으로 오진한다.
+        _log_event('__cron__', 'discover_scan_deadline',
+                   {'stage': stage, 'done': done, 'total': len(items)})
+    finally:
+        # wait=False 가 이 수정의 전부다 — 멈춘 워커를 기다리지 않는다.
+        ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
 def _store_discovery_rows(conn, rows: list, now: float):
     """스코어된 행(개별종목·ETF 공용)을 discovery_scores + history에 저장."""
     snap_date = strftime('%Y-%m-%d', gmtime(now + 9 * 3600))
@@ -10122,18 +10195,11 @@ def _do_discover_scan() -> dict:
         #   먼저 **진척을 기록**한다. 다음에 죽으면 몇 종목째인지 바로 보인다.
         #   실측(2026-11-07): 유니버스 212 + ETF 29 + 혁신 20 = 261종,
         #   종목당 4~9초, 동시성 2 → **11분 이상**. cron 타임아웃 15분과 가깝다.
-        _n_done = 0
-        with _cf.ThreadPoolExecutor(max_workers=2) as ex:
-            for m in ex.map(_fetch, universe):
-                rows.append(m)
-                _n_done += 1
-                if _n_done % 50 == 0:
-                    _log_event('__cron__', 'discover_scan_progress',
-                               {'stage': 'stocks', 'done': _n_done,
-                                'total': len(universe),
-                                'elapsed_s': round(time() - t0, 1)})
+        deadline = t0 + DISCOVER_SCAN_DEADLINE_S
+        rows = _scan_collect(_fetch, universe, deadline, 'stocks')
         _log_event('__cron__', 'discover_scan_progress',
-                   {'stage': 'stocks_done', 'done': _n_done,
+                   {'stage': 'stocks_done', 'done': len(rows),
+                    'total': len(universe),
                     'elapsed_s': round(time() - t0, 1)})
         scored = _garp_score(rows)
 
@@ -10161,9 +10227,7 @@ def _do_discover_scan() -> dict:
             m.update({'ticker': item['ticker'], 'name': item['name'],
                       'market': item['market'], 'sector': item['sector']})
             return m
-        with _cf.ThreadPoolExecutor(max_workers=2) as ex:
-            for m in ex.map(_fetch_etf, etf_uni):
-                etf_rows.append(m)
+        etf_rows = _scan_collect(_fetch_etf, etf_uni, deadline, 'etf')
         _log_event('__cron__', 'discover_scan_progress',
                    {'stage': 'etf_done', 'done': len(etf_rows),
                     'elapsed_s': round(time() - t0, 1)})
@@ -10179,9 +10243,7 @@ def _do_discover_scan() -> dict:
             m.update({'ticker': item['ticker'], 'name': item['name'],
                       'market': item['market'], 'sector': item['sector']})
             return m
-        with _cf.ThreadPoolExecutor(max_workers=2) as ex:
-            for m in ex.map(_fetch_innov, innov_uni):
-                innov_rows.append(m)
+        innov_rows = _scan_collect(_fetch_innov, innov_uni, deadline, 'innov')
         innov_scored = _innov_score(innov_rows)
 
         with _db() as conn:
@@ -10251,8 +10313,8 @@ def cron_discover_scan(req: DiscoverScanReq):
     #
     #   중복 방지는 _discover_scan_busy 가 한다. cron 과 수동 갱신이 겹쳐도
     #   두 번 돌지 않는다.
-    if _discover_scan_busy['v']:
-        el = (time() - float(_discover_scan_busy.get('started_at') or time())) / 60.0
+    el = _scan_busy_min()
+    if el is not None:
         return {'status': 'already_running', 'elapsed_min': round(el, 1)}
     import threading
     threading.Thread(target=_do_discover_scan, daemon=True).start()
@@ -10269,17 +10331,22 @@ def discover_scan_status(cu: dict = Depends(require_approved)):
 
     상태:
       running    — 돌고 있다 (elapsed_min 함께)
-      stalled    — 돌고 있다고 표시되는데 25분이 넘었다. 사실상 죽은 것이다
-                   (정상 소요 7~10분).
-      failed     — 마지막 실행이 예외로 끝났다 (last_error)
+      failed     — 마지막 실행이 예외로 끝났거나, 25분이 넘도록 응답이 없어
+                   **중단 처리**됐다 (last_error). 정상 소요는 7~11분이다.
       idle       — 돌고 있지 않다
+
+    2026-12-02 이전에는 'stalled' 를 따로 돌려줬다. 그건 말만 하고 아무것도
+    바꾸지 않는 상태여서 지웠다 — 이제 25분을 넘기면 `_scan_busy_min()` 이
+    실제로 잠금을 풀고 'failed' 로 넘긴다. 다시 누를 수 있다는 뜻이다.
     """
-    st = _discover_scan_busy
+    # 🟥 _scan_busy_min() 을 쓴다 — 판정과 조치를 같은 곳에서 한다.
+    #   예전에는 여기서만 'stalled' 라고 **말하고** 아무 일도 하지 않았다.
+    #   그 사이 두 입구는 계속 "이미 갱신 중입니다" 를 돌려줬다(2026-12-02 사고).
     now = time()
-    if st.get('v'):
-        el = (now - float(st.get('started_at') or now)) / 60.0
-        return {'status': 'stalled' if el > 25 else 'running',
-                'elapsed_min': round(el, 1)}
+    el = _scan_busy_min()
+    if el is not None:
+        return {'status': 'running', 'elapsed_min': round(el, 1)}
+    st = _discover_scan_busy
     if st.get('last_error'):
         return {'status': 'failed', 'error': st['last_error'],
                 'finished_min_ago': round((now - float(st.get('finished_at') or now)) / 60.0, 1)}
@@ -10293,8 +10360,8 @@ def discover_rescan(cu: dict = Depends(require_approved)):
     """관리자 수동 갱신 — 백그라운드 스레드로 스캔(UI 안 막힘). 즉시 상태 반환."""
     if not cu.get('is_admin'):
         raise HTTPException(403, "관리자만 갱신할 수 있습니다.")
-    if _discover_scan_busy['v']:
-        el = (time() - float(_discover_scan_busy.get('started_at') or time())) / 60.0
+    el = _scan_busy_min()
+    if el is not None:
         return {'status': 'already_running', 'elapsed_min': round(el, 1)}
     import threading
     threading.Thread(target=_do_discover_scan, daemon=True).start()

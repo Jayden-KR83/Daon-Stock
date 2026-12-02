@@ -217,4 +217,8 @@ def test_cron_scan_does_not_block_the_request():
     body = SRC[i:SRC.index('\n@app.get("/api/discover/scan_status")')]
     assert 'threading.Thread' in body, 'cron 이 동기로 돈다 — curl 타임아웃에 걸린다'
     assert 'return _do_discover_scan()' not in body
-    assert "_discover_scan_busy['v']" in body, 'cron 과 수동 갱신이 겹치면 두 번 돈다'
+    # 2026-12-02: 예전에는 `_discover_scan_busy['v']` 라는 **표현식**을 못 박았다.
+    #   의도는 "겹치면 두 번 돌지 않는다"였는데, 그 raw 플래그가 멈추면 영구히
+    #   잠기는 것이 바로 그날 사고였다. 이제 자가해제 가드를 거친다.
+    #   → 테스트는 **의도**를 지키고 구현을 못 박지 않는다.
+    assert '_scan_busy_min()' in body, 'cron 과 수동 갱신이 겹치면 두 번 돈다'
