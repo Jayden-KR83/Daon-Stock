@@ -6,6 +6,7 @@ import { getPortfolio, authLogout, updateProfile, getBackup, restoreBackup, auth
 import { useStore, THEME_ORDER, THEME_META } from '../store'
 import { useAccounts } from '../utils/accounts'
 import TwoFactorCard from '../components/TwoFactorCard'
+import PasskeyCard from '../components/PasskeyCard'
 import AccountCashCard from '../components/AccountCashCard'
 import PushSetupCard from '../components/PushSetupCard'
 import AppVersionCard from '../components/AppVersionCard'
@@ -43,6 +44,10 @@ export default function ManageTab() {
           세 개 다 남긴다 — 숨기는 것이 아니라 한 자리에 두는 것이 목적이다. */}
       <ShortcutCard setActiveTab={setActiveTab} isAdmin={!!currentUser?.is_admin} />
 
+      {/* 패스키가 먼저다 — 2026-12-03 오너가 "2단계 인증 그럼 패스키로 변경하자".
+          TOTP 카드는 남겨 둔다. 이미 켜 둔 사람이 끌 길이 있어야 하고,
+          패스키를 못 쓰는 기기도 있다. 고르는 것은 오너 몫이다. */}
+      {currentUser && <PasskeyCard />}
       {/* 2단계 인증 — 로그인 잠금(무차별 대입 차단)과 짝이 되는 계정 방어선 */}
       {currentUser && <TwoFactorCard />}
 

@@ -521,6 +521,20 @@ def _init_db():
             cost_usd      REAL    NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_ai_spend_ts ON ai_spend(ts DESC);
+        -- ── 패스키(WebAuthn) 자격증명 (2026-12-03) ──────────────────────
+        -- 오너: "2단계 인증 그럼 패스키(지문)로 변경하자"
+        -- 저장하는 것은 **공개키**다. 지문·얼굴 데이터는 기기 밖으로 나오지 않고
+        -- 서버는 그것을 받지도, 볼 수도 없다 — 생체정보를 보관하는 게 아니다.
+        CREATE TABLE IF NOT EXISTS passkeys (
+            cred_id      TEXT PRIMARY KEY,   -- base64url credential id
+            user_id      TEXT NOT NULL,
+            public_key   BLOB NOT NULL,
+            sign_count   INTEGER NOT NULL DEFAULT 0,
+            name         TEXT NOT NULL DEFAULT '',   -- '내 노트북' 같은 별명
+            created_at   REAL NOT NULL,
+            last_used_at REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
         """)
 
 _init_db()
@@ -1519,6 +1533,12 @@ def _verify_password(password: str, stored: str) -> bool:
     except Exception:
         return False
 
+# 세션 수명과 갱신 기준. 발급·갱신이 이 두 상수만 본다 —
+# 예전에는 `time() + 30 * 86400` 이 세 군데에 흩어져 있었다.
+SESSION_TTL_S             = 30 * 86400
+SESSION_RENEW_WHEN_LEFT_S = 20 * 86400   # 남은 수명이 이보다 짧으면 밀어 준다
+
+
 def _get_user_from_token(token: str) -> Optional[dict]:
     with _db() as conn:
         row = conn.execute(
@@ -1526,8 +1546,26 @@ def _get_user_from_token(token: str) -> Optional[dict]:
             "u.status, u.ai_enabled FROM sessions s "
             "JOIN users u ON u.user_id=s.user_id WHERE s.token=?", (token,)
         ).fetchone()
-    if not row or row['expires'] < time():
+    now = time()
+    if not row or row['expires'] < now:
         return None
+
+    # ─── 쓰는 기기는 로그인이 안 풀린다 (2026-12-03, 오너 요청) ───────────
+    # 오너: "한 번 로그인 하면 동일 기기는 계속 로그인 되게 해"
+    #
+    # 세션은 원래 30일 고정이었다. 매일 쓰는 기기도 30일째에 한 번은 반드시
+    # 튕긴다 — 만료가 **발급 시점 기준**이라 쓰는 것과 무관하게 흐르기 때문이다.
+    # 쓰는 동안 수명을 밀어 준다(sliding). 안 쓰면 30일 뒤 자연히 만료된다.
+    #
+    # ⚠ 매 요청마다 UPDATE 하면 SQLite 쓰기 경합이 생긴다. 남은 수명이
+    #   갱신 기준보다 짧을 때만 쓴다 — 기기 하나당 약 10일에 한 번이다.
+    if row['expires'] - now < SESSION_RENEW_WHEN_LEFT_S:
+        try:
+            with _db() as conn:
+                conn.execute("UPDATE sessions SET expires=? WHERE token=?",
+                             (now + SESSION_TTL_S, token))
+        except Exception:
+            pass        # 갱신 실패가 로그인을 막아서는 안 된다
     return {
         "user_id":    row['user_id'],
         "email":      row['email'],
@@ -1693,7 +1731,7 @@ def auth_register(req: RegisterReq):
         with _db() as conn:
             conn.execute(
                 "INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)",
-                (token, uid, time() + 30 * 86400)
+                (token, uid, time() + SESSION_TTL_S)
             )
         _bump_login(uid)
         _log_event(uid, 'login', {'auto_first_user': True})
@@ -2080,6 +2118,250 @@ def _clear_login_failures(email: str):
         conn.execute("DELETE FROM login_attempts WHERE key=?", (f'email:{email}',))
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 패스키 (WebAuthn) — 2026-12-03, 오너 요청
+# ═══════════════════════════════════════════════════════════════════════════
+# 오너: "2단계 인증 그럼 패스키(지문)로 변경하자"
+#
+# 왜 TOTP 보다 나은가: TOTP 는 '아는 것(비밀번호) + 가진 것(6자리)' 인데 6자리는
+# 피싱 사이트에 그대로 옮겨 적을 수 있다. 패스키는 서명이 **도메인에 묶여** 있어
+# 가짜 사이트에서는 애초에 동작하지 않는다. 그리고 타이핑이 없다 —
+# 오너가 같은 날 말한 "매번 로그인은 불편해" 와 방향이 같다.
+#
+# 🟥 서버는 **공개키만** 저장한다. 지문·얼굴은 기기를 떠나지 않고 서버로 오지 않는다.
+#
+# 🟥 비밀번호 로그인을 없애지 않는다. 패스키는 **더하는** 것이다.
+#   기기를 잃거나 브라우저 데이터를 지우면 들어올 길이 하나뿐인 상태가 되는데,
+#   그건 보안이 아니라 잠김이다. 오너가 패스키만 쓰기로 결정하는 것은 그 다음 문제다.
+#
+# 🟥 import 를 감싼다. 설치가 실패해도 **앱 전체가 죽으면 안 된다** —
+#   배포 스크립트가 pip install 을 조용히 넘기는 경로가 있어, 여기서 ImportError 가
+#   나면 사이트가 통째로 내려간다. 없으면 패스키 기능만 꺼진다.
+try:
+    import webauthn as _wa
+    from webauthn.helpers.structs import (
+        AuthenticatorSelectionCriteria as _WaSel,
+        ResidentKeyRequirement as _WaRK,
+        UserVerificationRequirement as _WaUV,
+        PublicKeyCredentialDescriptor as _WaDesc,
+    )
+    PASSKEY_OK = True
+    PASSKEY_ERR = ''
+except Exception as _e:          # noqa: BLE001
+    _wa = None
+    PASSKEY_OK = False
+    PASSKEY_ERR = str(_e)[:160]
+
+# RP ID 는 **출처(origin)의 도메인과 정확히 같아야** 한다. 서로 다르면 브라우저가
+# 조용히 거부한다. 운영과 로컬 개발 두 가지만 허용한다.
+# ⚠ IP 주소(127.0.0.1)는 RP ID 가 될 수 없다 — 브라우저가 거부한다.
+#   로컬 검사도 반드시 'localhost' 이름으로 접속해야 한다.
+PASSKEY_ORIGINS = {
+    'https://daonwealth.com':  'daonwealth.com',
+    'http://localhost:8501':   'localhost',   # 로컬 백엔드(정적까지 같이 서빙)
+    'http://localhost:5173':   'localhost',   # vite dev
+    'http://localhost:4173':   'localhost',   # vite preview
+}
+PASSKEY_CHALLENGE_TTL = 300          # 5분. 짧게 둔다 — 재사용을 막는 게 핵심이다
+_passkey_challenges: dict = {}       # {handle: (challenge_bytes, user_id|'', expires)}
+_passkey_lock = Lock()               # 이 파일은 `from threading import Lock` 만 들여온다
+
+
+def _b64url(raw: bytes) -> str:
+    """패딩 없는 base64url. WebAuthn 이 자격증명 id 를 주고받는 형식이다."""
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+
+
+def _passkey_rp(request: Request) -> tuple[str, str]:
+    """요청 Origin → (rp_id, origin). 허용 목록에 없으면 거부한다.
+
+    Origin 을 그대로 믿지 않고 **허용 목록으로 좁힌다** — 믿으면 아무 사이트나
+    자기 도메인으로 서명을 받아 갈 수 있다.
+    """
+    origin = request.headers.get('origin') or ''
+    rp_id = PASSKEY_ORIGINS.get(origin)
+    if not rp_id:
+        raise HTTPException(400, f"이 주소에서는 패스키를 쓸 수 없습니다: {origin or '(없음)'}")
+    return rp_id, origin
+
+
+def _passkey_guard():
+    if not PASSKEY_OK:
+        raise HTTPException(503, "패스키 기능을 쓸 수 없습니다 — 서버에 webauthn "
+                                 f"라이브러리가 설치되지 않았습니다. ({PASSKEY_ERR})")
+
+
+def _put_challenge(challenge: bytes, user_id: str = '') -> str:
+    handle = secrets.token_urlsafe(18)
+    now = time()
+    with _passkey_lock:
+        # 만료된 것은 들어올 때마다 치운다 — 따로 청소기를 두지 않는다
+        for k in [k for k, v in _passkey_challenges.items() if v[2] < now]:
+            _passkey_challenges.pop(k, None)
+        _passkey_challenges[handle] = (challenge, user_id, now + PASSKEY_CHALLENGE_TTL)
+    return handle
+
+
+def _take_challenge(handle: str) -> tuple[bytes, str]:
+    """한 번 쓰면 사라진다. 같은 챌린지를 두 번 쓰지 못하게 하는 것이 요점이다."""
+    with _passkey_lock:
+        item = _passkey_challenges.pop(handle or '', None)
+    if not item or item[2] < time():
+        raise HTTPException(400, "인증 요청이 만료됐습니다. 다시 시도해주세요.")
+    return item[0], item[1]
+
+
+class PasskeyVerifyReq(BaseModel):
+    handle: str = ''
+    credential: dict = {}
+    name: str = ''
+
+
+@app.get("/api/auth/passkey/status")
+def passkey_status(cu: dict = Depends(get_current_user)):
+    """이 계정에 등록된 패스키 목록. 기능 가용 여부도 함께 — 화면이 숨길지 정한다."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT cred_id, name, created_at, last_used_at FROM passkeys "
+            "WHERE user_id=? ORDER BY created_at DESC", (cu['user_id'],)).fetchall()
+    return {
+        'available': PASSKEY_OK,
+        'reason': '' if PASSKEY_OK else PASSKEY_ERR,
+        'keys': [{'id': r['cred_id'][:16], 'cred_id': r['cred_id'], 'name': r['name'],
+                  'created_at': r['created_at'], 'last_used_at': r['last_used_at']}
+                 for r in rows],
+    }
+
+
+@app.post("/api/auth/passkey/register/options")
+def passkey_register_options(request: Request, cu: dict = Depends(get_current_user)):
+    """등록 1단계 — 브라우저에 넘길 옵션. 로그인한 상태에서만 부를 수 있다."""
+    _passkey_guard()
+    rp_id, _ = _passkey_rp(request)
+    with _db() as conn:
+        rows = conn.execute("SELECT cred_id FROM passkeys WHERE user_id=?",
+                            (cu['user_id'],)).fetchall()
+    opts = _wa.generate_registration_options(
+        rp_id=rp_id,
+        rp_name='다온',
+        # user_id 는 바이트다. 이메일을 넣지 않는다 — 인증기에 남는 값이라
+        # 기기 분실 시 계정 식별자가 그대로 노출된다.
+        user_id=cu['user_id'].encode(),
+        user_name=cu.get('nickname') or (cu.get('email') or '').split('@')[0] or '다온',
+        user_display_name=cu.get('nickname') or '다온',
+        # 같은 기기에 두 번 만들지 않게 이미 있는 것을 제외한다
+        exclude_credentials=[_WaDesc(id=_wa.base64url_to_bytes(r['cred_id'])) for r in rows],
+        authenticator_selection=_WaSel(
+            # resident_key=REQUIRED → **아이디 없이** 지문만으로 로그인된다.
+            # 이게 오너가 원한 "지문" 경험의 핵심이다.
+            resident_key=_WaRK.REQUIRED,
+            user_verification=_WaUV.REQUIRED,
+        ),
+    )
+    handle = _put_challenge(opts.challenge, cu['user_id'])
+    return {'handle': handle, 'options': json.loads(_wa.options_to_json(opts))}
+
+
+@app.post("/api/auth/passkey/register/verify")
+def passkey_register_verify(req: PasskeyVerifyReq, request: Request,
+                            cu: dict = Depends(get_current_user)):
+    """등록 2단계 — 브라우저가 만든 자격증명을 검증하고 공개키를 저장한다."""
+    _passkey_guard()
+    rp_id, origin = _passkey_rp(request)
+    challenge, uid = _take_challenge(req.handle)
+    if uid != cu['user_id']:
+        raise HTTPException(400, "다른 계정의 등록 요청입니다.")
+    try:
+        v = _wa.verify_registration_response(
+            credential=req.credential,
+            expected_challenge=challenge,
+            expected_rp_id=rp_id,
+            expected_origin=origin,
+            require_user_verification=True,
+        )
+    except Exception as e:                      # noqa: BLE001
+        raise HTTPException(400, f"패스키 등록을 확인하지 못했습니다: {str(e)[:140]}")
+
+    cred_id = _b64url(v.credential_id)
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO passkeys "
+            "(cred_id, user_id, public_key, sign_count, name, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (cred_id, cu['user_id'], v.credential_public_key, v.sign_count,
+             (req.name or '이 기기')[:40], time()))
+    _log_event(cu['user_id'], 'passkey_registered', {'name': (req.name or '이 기기')[:40]})
+    return {'ok': True, 'cred_id': cred_id}
+
+
+@app.post("/api/auth/passkey/login/options")
+def passkey_login_options(request: Request):
+    """로그인 1단계 — 아이디를 묻지 않는다(discoverable credential)."""
+    _passkey_guard()
+    rp_id, _ = _passkey_rp(request)
+    opts = _wa.generate_authentication_options(
+        rp_id=rp_id, user_verification=_WaUV.REQUIRED)
+    handle = _put_challenge(opts.challenge)
+    return {'handle': handle, 'options': json.loads(_wa.options_to_json(opts))}
+
+
+@app.post("/api/auth/passkey/login/verify")
+def passkey_login_verify(req: PasskeyVerifyReq, request: Request):
+    """로그인 2단계 — 서명을 검증하고 세션을 발급한다."""
+    _passkey_guard()
+    rp_id, origin = _passkey_rp(request)
+    challenge, _ = _take_challenge(req.handle)
+    cred_id = str((req.credential or {}).get('id') or '')
+    if not cred_id:
+        raise HTTPException(400, "자격증명이 비어 있습니다.")
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT p.user_id, p.public_key, p.sign_count, u.status "
+            "FROM passkeys p JOIN users u ON u.user_id=p.user_id "
+            "WHERE p.cred_id=?", (cred_id,)).fetchone()
+    if not row:
+        raise HTTPException(401, "등록되지 않은 패스키입니다.")
+    if row['status'] != 'approved':
+        raise HTTPException(403, "승인 대기 중이거나 정지된 계정입니다.")
+    try:
+        v = _wa.verify_authentication_response(
+            credential=req.credential,
+            expected_challenge=challenge,
+            expected_rp_id=rp_id,
+            expected_origin=origin,
+            credential_public_key=row['public_key'],
+            credential_current_sign_count=row['sign_count'],
+            require_user_verification=True,
+        )
+    except Exception as e:                      # noqa: BLE001
+        raise HTTPException(401, f"패스키 인증에 실패했습니다: {str(e)[:140]}")
+
+    now = time()
+    token = secrets.token_urlsafe(32)
+    with _db() as conn:
+        # sign_count 는 복제 탐지용이다. 라이브러리가 역행을 막아 주므로
+        # 여기서는 올라간 값을 저장만 한다.
+        conn.execute("UPDATE passkeys SET sign_count=?, last_used_at=? WHERE cred_id=?",
+                     (v.new_sign_count, now, cred_id))
+        conn.execute("INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)",
+                     (token, row['user_id'], now + SESSION_TTL_S))
+    _log_event(row['user_id'], 'passkey_login', {})
+    return {'token': token}
+
+
+@app.delete("/api/auth/passkey/{cred_id:path}")
+def passkey_delete(cred_id: str, cu: dict = Depends(get_current_user)):
+    """패스키 삭제. 남의 것을 지우지 못하게 user_id 를 조건에 함께 건다."""
+    with _db() as conn:
+        cur = conn.execute("DELETE FROM passkeys WHERE cred_id=? AND user_id=?",
+                           (cred_id, cu['user_id']))
+        n = cur.rowcount
+    if not n:
+        raise HTTPException(404, "그런 패스키가 없습니다.")
+    _log_event(cu['user_id'], 'passkey_deleted', {})
+    return {'ok': True}
+
+
 @app.post("/api/auth/login")
 def auth_login(req: LoginReq, request: Request):
     email = req.email.lower().strip()
@@ -2137,7 +2419,7 @@ def auth_login(req: LoginReq, request: Request):
     with _db() as conn:
         conn.execute(
             "INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)",
-            (token, row['user_id'], time() + 30 * 86400)
+            (token, row['user_id'], time() + SESSION_TTL_S)
         )
     _clear_login_failures(email)
     _bump_login(row['user_id'])
@@ -6508,6 +6790,13 @@ def get_price(ticker: str):
 def get_prices(tickers: str):
     lst = [t.strip() for t in tickers.split(',') if t.strip()]
     return _batch_prices(lst)
+
+
+# 📌 목록용 미니 추세선은 **여기 따로 만들지 않는다.**
+#   2026-12-03 에 `/api/sparks` 를 새로 만들었다가 지웠다 — 붙이기 전에 운영에서
+#   재 보니 바로 위 `/api/prices` 가 **이미** spark 를 함께 돌려주고 있었다
+#   (KR 23포인트 · US 21포인트). 없는 줄 알고 만든 중복이었다.
+#   같은 데이터를 주는 길이 둘이면 다음 사람은 "뭐가 맞지"부터 묻게 된다.
 
 
 @app.post("/api/admin/audit_tickers")

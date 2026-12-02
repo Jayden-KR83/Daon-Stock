@@ -138,19 +138,26 @@
 /* 이름이 두 줄까지 펴지려면 폭이 필요하다. 보조 식별자를 감춰 번 자리에 더해,
    스파크라인 칸을 조금 양보받아 이름 칸을 넓힌다(스파크라인은 추세만 보면 되므로
    폭이 줄어도 정보 손실이 작다). */
-/* 모바일(앱) 행은 **4열**이다 — 스파크라인 열을 접었다(2026-11-03).
-   실측(390px): 아바타 38 · 이름 94 · 스파크 40 · 값 124 · 액션 30.
-   이름이 94px 뿐이라 긴 종목명이 두 줄로 접히는데, 그 옆 40px 스파크라인은
-   **읽을 수 없는 크기**였다(원래 72px 를 요청하지만 0.55fr 로 눌린다).
-   게다가 같은 정보(오늘 등락)가 바로 아래 메타에 '오늘 +1.2%' 로 이미 글자로 있다.
-   → 접고 그 폭을 이름에 준다. 데스크톱은 폭이 넉넉하므로 그대로 둔다. */
+/* 모바일(앱) 행에도 추세선을 **되살린다** (2026-12-03, 오너 요청).
+   오너: "모바일 버전도 메인 화면에서 일일 시세 추세 그래프를 종목별로
+          나타내면 좋을 것 같은데? 화면의 한계인건가?"
+   → 화면 한계가 아니었다.
+
+   🟥 2026-11-03 에 접으면서 주석에 "실측(390px): 이름 94 · 스파크 40" 이라
+     적어 뒀는데, 다시 재 보니 **이름 칸이 198px 이고 종목명은 1줄**이었다.
+     그 사이 보조 식별자를 감추고 레이아웃이 바뀌어 수치가 낡은 것이다.
+     **주석에 적힌 옛 실측치로 설계하지 않는다 — 다시 잰다.**
+     (`node frontend/scripts/measure-holding-row.mjs` 가 그 자리에서 재 준다)
+
+   198px 중 56px 을 추세선에 준다. 남는 이름 칸 ~138px 은 한글 종목명 한 줄에
+   충분하고, 긴 ETF 이름은 아래 line-clamp:2 가 이미 받아 준다. */
 .app-mode-app .holding-row {
-  grid-template-columns: 38px minmax(0, 1fr) auto auto;
+  grid-template-columns: 38px minmax(0, 1fr) 56px auto auto;
   grid-template-areas:
-    "avatar identity value   actions"
-    "avatar meta     pnl     actions";
+    "avatar identity spark value   actions"
+    "avatar meta     spark pnl     actions";
 }
-.app-mode-app .holding-row > .h-spark { display: none; }
+.app-mode-app .holding-row > .h-spark { display: flex; }
 .app-mode-app .holding-row > .h-identity {
   display: block;          /* flex baseline 이면 줄바꿈 상자가 만들어지지 않는다 */
   overflow: hidden;
@@ -179,8 +186,11 @@
   .h-value-main { font-size: 13.5px; }
 }
 
-/* 매우 좁은 화면(<360px)에서 sparkline 숨김 */
-@media (max-width: 360px) {
+/* 매우 좁은 화면(<340px)에서만 sparkline 숨김.
+   2026-12-03: 기준을 360 → 340 으로 낮췄다. 360px 기기에서 실측하니 행 폭이
+   332px 이고, 추세선 56px 을 떼도 이름 칸이 ~108px 남아 두 줄로 받아낸다.
+   그보다 좁은 화면은 요즘 기기에 사실상 없다. */
+@media (max-width: 340px) {
   .holding-row {
     grid-template-columns: 38px minmax(0, 1fr) 0 auto auto;
     column-gap: 8px;

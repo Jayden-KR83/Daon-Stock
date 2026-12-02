@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react'
-import { authLogin, authRegister, authDemo } from '../api'
+import { authLogin, authRegister, authDemo, authMe } from '../api'
+import { passkeySupported, loginWithPasskey } from '../passkeyClient'
 import { useStore } from '../store'
 import './LoginPage.css'
 
@@ -20,6 +21,8 @@ const I = {
 export default function LoginPage() {
   const setAuth = useStore(s => s.setAuth)
   const [mode, setMode] = useState('login')
+  const [pkBusy, setPkBusy] = useState(false)
+  const [pkError, setPkError] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [name, setName] = useState('')
@@ -61,6 +64,26 @@ export default function LoginPage() {
       }
       setError(detail || '오류가 발생했습니다. 다시 시도해주세요.')
     } finally { setLoading(false) }
+  }
+
+  /* 패스키 로그인 — 아이디를 묻지 않는다. 기기가 "이 사람 맞다"고 서명해 준다.
+     실패 메시지를 구분해서 보여준다: 취소(NotAllowedError)와 "등록된 게 없다"는
+     사용자가 할 일이 다르다. 뭉뚱그리면 "안 되네" 로 끝나 버린다. */
+  async function handlePasskey() {
+    setPkError(''); setPkBusy(true)
+    try {
+      const { token } = await loginWithPasskey()
+      localStorage.setItem('authToken', token)
+      const me = await authMe()
+      setAuth(token, me)
+    } catch (err) {
+      const name = err?.name || ''
+      const detail = err?.response?.data?.detail || ''
+      setPkError(
+        name === 'NotAllowedError'
+          ? '취소했거나 이 기기에 등록된 패스키가 없습니다. 비밀번호로 로그인한 뒤 설정에서 이 기기를 등록해주세요.'
+          : detail || err?.message || '패스키 로그인에 실패했습니다.')
+    } finally { setPkBusy(false) }
   }
 
   async function handleDemo() {
@@ -195,6 +218,20 @@ export default function LoginPage() {
                 {loading ? (mode === 'login' ? '로그인 중...' : '생성 중...') : (mode === 'login' ? '로그인' : '계정 만들기')}
               </button>
             </form>
+
+            {/* 패스키 — 아이디·비밀번호 없이 지문/얼굴로 들어온다 (2026-12-03).
+                이 기기에 등록된 패스키가 없으면 눌러도 아무것도 안 뜨므로,
+                실패를 조용히 삼키지 않고 "이 기기에 등록된 게 없다"고 말해 준다. */}
+            {mode === 'login' && passkeySupported() && (
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="dl-btn dl-btn-ghost"
+                  onClick={handlePasskey} disabled={loading || pkBusy}
+                  style={{ width: '100%', padding: '12px' }}>
+                  {pkBusy ? '기기 확인 중…' : '지문·얼굴로 로그인'}
+                </button>
+                {pkError && <div className="dl-msg dl-msg-err" style={{ marginTop: 8 }}>{pkError}</div>}
+              </div>
+            )}
 
             <div className="dl-auth-demo">
               <button type="button" className="dl-btn dl-btn-ghost" onClick={handleDemo} disabled={loading}

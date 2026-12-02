@@ -12,7 +12,12 @@ import React from 'react'
  */
 export default function Sparkline({ values = [], width = 72, height = 22,
                                     positive = true, baseline = null }) {
-  if (!values || values.length < 2) return <svg width={width} height={height} />
+  /* 🟥 2026-12-03: width 를 **상한**으로 바꿨다(고정 → max-width + viewBox).
+     모바일 행에 추세선을 되살리면서 칸이 56px 인데 컴포넌트는 72px 를 그려
+     옆 칸을 밀어냈다. viewBox 가 없으면 SVG 는 폭이 줄어도 내용이 안 줄고
+     그냥 잘린다 — 줄어든 것처럼 보이지만 선이 잘린 그림이 된다. */
+  const box = { display: 'block', width: '100%', maxWidth: width }
+  if (!values || values.length < 2) return <svg style={box} height={height} />
   const mn0 = Math.min(...values)
   const mx0 = Math.max(...values)
   // 기준선이 구간 안에 들어오도록 범위를 넓힌다 — 넓히지 않으면 잘려 안 보인다
@@ -26,14 +31,18 @@ export default function Sparkline({ values = [], width = 72, height = 22,
     `${(i / (values.length - 1) * width).toFixed(1)},${y(v)}`
   ).join(' L ')
   return (
-    <svg width={width} height={height} style={{ display: 'block' }}
+    <svg viewBox={`0 0 ${width} ${height}`} height={height} style={box}
+      preserveAspectRatio="none"
       role="img" aria-label={positive ? '상승 추이' : '하락 추이'}>
       {hasBase && (
         <line x1="0" x2={width} y1={y(baseline)} y2={y(baseline)}
           stroke="var(--clr-text-muted)" strokeWidth="1"
           strokeDasharray="2 2" opacity="0.55" />
       )}
+      {/* non-scaling-stroke: preserveAspectRatio="none" 로 가로만 줄이면 선 굵기도
+          같이 눌려 얇아진다. 선 굵기는 화면 기준으로 고정한다. */}
       <path d={`M ${pts}`} fill="none" stroke={color} strokeWidth="1.5"
+        vectorEffect="non-scaling-stroke"
         strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
