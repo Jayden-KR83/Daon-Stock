@@ -30,6 +30,7 @@ export default function NotificationsBell() {
   const [tab, setTab] = useState('notif')  // 'notif' | 'rules'
   const [push, setPush] = useState('off')  // 'unsupported'|'denied'|'on'|'off'
   const [pushBusy, setPushBusy] = useState(false)
+  const [pushHelp, setPushHelp] = useState(false)   // 권한 푸는 법 펼침
   const qc = useQueryClient()
   const setChartTicker = useStore(s => s.setChartTicker)
 
@@ -62,21 +63,43 @@ export default function NotificationsBell() {
     return () => window.removeEventListener('keydown', onKey)
   }, [open])
 
-  // 시트 열릴 때 현재 푸시 구독 상태 조회
+  /* 시트가 열릴 때 + 창이 다시 활성화될 때 푸시 상태를 다시 읽는다.
+     🟥 2026-12-03 오너: "토글키를 그 즉시 켜고 끌 수 있게 해"
+     권한이 **차단(denied)** 이면 웹앱은 다시 물어볼 수 없다 — 브라우저가
+     `requestPermission()` 을 프롬프트 없이 즉시 denied 로 돌려준다.
+     그래서 '즉시 켜기'는 브라우저 설정에서 풀어야만 가능하다.
+     대신 **풀고 돌아온 순간**은 즉시 반영되게 한다 — 예전에는 새로고침해야
+     토글이 살아나서, 권한을 풀고 와도 여전히 죽어 있는 것처럼 보였다. */
   useEffect(() => {
     if (!open) return
     let alive = true
-    getPushState().then(s => { if (alive) setPush(s) })
-    return () => { alive = false }
+    const read = () => getPushState().then(s => { if (alive) setPush(s) })
+    read()
+    window.addEventListener('focus', read)
+    document.addEventListener('visibilitychange', read)
+    return () => {
+      alive = false
+      window.removeEventListener('focus', read)
+      document.removeEventListener('visibilitychange', read)
+    }
   }, [open])
 
   async function onTogglePush() {
     if (pushBusy) return
+    // 차단 상태에서는 누르면 **푸는 방법**을 연다. 죽은 컨트롤로 두지 않는다 —
+    // 눌리지 않는 토글은 "고장났나"로 읽힌다(2026-11-05 와 같은 지적).
+    if (push === 'denied') { setPushHelp(v => !v); return }
+    if (push === 'unsupported') { setPushHelp(v => !v); return }
     setPushBusy(true)
+    // 낙관적 반영 — 손가락을 뗀 즉시 토글이 움직인다. 실패하면 되돌린다.
+    const prev = push
+    setPush(prev === 'on' ? 'off' : 'on')
     try {
-      setPush(push === 'on' ? await disablePush() : await enablePush())
+      setPush(prev === 'on' ? await disablePush() : await enablePush())
     } catch (e) {
-      setPush(e?.message === 'denied' ? 'denied' : await getPushState())
+      const next = e?.message === 'denied' ? 'denied' : await getPushState()
+      setPush(next)
+      if (next === 'denied') setPushHelp(true)
     } finally {
       setPushBusy(false)
     }
@@ -203,7 +226,7 @@ export default function NotificationsBell() {
                     {push === 'unsupported'
                       ? '이 브라우저는 미지원 · iOS는 홈 화면에 추가 후 사용 가능'
                       : push === 'denied'
-                      ? '브라우저 설정에서 알림 권한이 차단됨 — 권한 허용 후 다시 시도'
+                      ? '브라우저가 이 사이트의 알림을 막아 둔 상태 — 눌러서 푸는 법 보기'
                       : push === 'on'
                       ? '앱을 닫아도 급등락·목표가·손절가 알림이 도착합니다'
                       : '켜면 앱을 닫아도 알림을 받습니다'}
@@ -226,10 +249,35 @@ export default function NotificationsBell() {
                     그래서 같은 줄이 어떤 날은 토글이 있고 어떤 날은 설명문만 남았다.
                     사라지는 컨트롤은 "고장났나"로 읽힌다 — 자리를 지키고,
                     누를 수 없는 이유를 옆에 적는 편이 낫다. */}
+                {/* 2026-12-03: disabled 를 뗐다. 차단 상태에서도 **눌린다** —
+                    누르면 푸는 법이 펼쳐진다. 브라우저가 막은 것을 앱이 풀 수는
+                    없지만, 막혔다는 사실과 푸는 길은 손가락 아래 있어야 한다. */}
                 <ToggleSwitch checked={push === 'on'} busy={pushBusy}
-                  disabled={push === 'unsupported' || push === 'denied'}
                   label="푸시 알림" onChange={() => onTogglePush()} />
               </div>
+
+              {pushHelp && (push === 'denied' || push === 'unsupported') && (
+                <div className="ko-keep" style={{
+                  padding: '10px 12px', fontSize: 11, lineHeight: 1.75,
+                  color: 'var(--m-text-secondary)',
+                  borderBottom: '1px solid var(--m-outline-variant)',
+                }}>
+                  {push === 'denied' ? (
+                    <>
+                      <b>브라우저에서 푸는 법</b><br />
+                      1. 주소창 왼쪽 <b>자물쇠</b>(또는 ⓘ) 누르기<br />
+                      2. <b>알림</b> → <b>허용</b>으로 바꾸기<br />
+                      3. 이 창으로 돌아오면 <b>토글이 바로 살아납니다</b>
+                    </>
+                  ) : (
+                    <>
+                      <b>이 브라우저는 웹 푸시를 지원하지 않습니다.</b><br />
+                      iPhone·iPad는 Safari에서 <b>공유 → 홈 화면에 추가</b> 후
+                      홈 화면 아이콘으로 열면 사용할 수 있습니다.
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* Tabs */}
               <div style={{ display: 'flex', padding: '8px 12px', gap: 6,

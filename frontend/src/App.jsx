@@ -166,15 +166,39 @@ export default function App() {
     }
   }, [theme])
 
-  const { data: meData, isError: meError } = useQuery({
+  /* 🟥 2026-12-03 — "PC 켤 때마다 로그인해야 하나?" 의 원인이 여기였다.
+     예전 코드는 `retry: false` + `if (meError) setAuth(null, null)` 이었다.
+     즉 인증 확인 요청이 **어떤 이유로든 실패하면 로그아웃**시켰다 —
+     네트워크 타임아웃, 서버 500, 심지어 부팅 직후 서버가 잠깐 느린 것까지.
+
+     서버 세션은 원래 **30일**이고 토큰도 localStorage 에 멀쩡히 있었다.
+     로그인이 풀린 게 아니라 **못 물어본 것**을 로그인 풀린 걸로 취급했다.
+     12-02 사고(서버가 9초씩 멈춤) 동안 이게 매번 터졌다.
+
+     "서버에 못 닿았다" 와 "너는 로그인돼 있지 않다" 는 다른 말이다.
+       · 401/403  → 진짜로 세션이 죽었다. 로그아웃한다.
+       · 그 밖(타임아웃·5xx·네트워크) → 서버 사정이다. **토큰을 지키고 다시 묻는다.** */
+  const { data: meData, error: meErrObj } = useQuery({
     queryKey: ['auth-me'],
     queryFn: authMe,
     enabled: !!authToken,
-    retry: false,
     staleTime: 5 * 60_000,
+    // 401/403 은 재시도해도 같은 답이다. 그 외에는 세 번까지 기다려 본다
+    // (PC 부팅 직후 서버 콜드스타트가 20초 타임아웃에 걸리는 일이 실제로 있었다).
+    retry: (count, err) => {
+      const s = err?.response?.status
+      if (s === 401 || s === 403) return false
+      return count < 3
+    },
+    retryDelay: (count) => Math.min(1000 * 2 ** count, 8000),
   })
   useEffect(() => { if (meData) setAuth(authToken, meData) }, [meData])
-  useEffect(() => { if (meError) setAuth(null, null) }, [meError])
+  useEffect(() => {
+    const s = meErrObj?.response?.status
+    if (s === 401 || s === 403) setAuth(null, null)
+    // 그 밖의 오류는 **아무것도 하지 않는다.** 화면은 마지막으로 받은
+    // currentUser 로 계속 돌고, react-query 가 알아서 다시 물어본다.
+  }, [meErrObj])
 
   const { data: rateData } = useQuery({
     queryKey: ['usdkrw'],
